@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fábrica de Vídeos IA</title>
+<style>
+:root{--bg:#10131a;--card:#1a1f2b;--tx:#eef1f7;--mut:#9aa4b8;--ac:#ffb020;--bd:#2c3446}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px}
+h1{font-size:1.6rem;margin:8px 0}h2{font-size:1.05rem;margin:0 0 10px}
+section,details{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px;margin:14px 0}
+label{display:block;margin:10px 0 4px;color:var(--mut);font-size:.9rem}
+textarea,input,select{width:100%;background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:10px;font:inherit}
+input[type=checkbox]{width:auto;margin-right:8px}
+button,a.btn{display:inline-block;width:100%;margin-top:12px;padding:13px;border:0;border-radius:10px;background:var(--ac);color:#1b1300;font:700 1rem system-ui;text-align:center;text-decoration:none;cursor:pointer}
+button:disabled{opacity:.45}
+.cena{border-top:1px solid var(--bd);padding-top:8px;margin-top:10px}
+canvas,video{width:100%;max-height:70vh;border-radius:10px;background:#000}
+#log{font-size:.85rem;color:var(--mut);white-space:pre-wrap;max-height:200px;overflow:auto}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>🎬 Fábrica de Vídeos IA</h1>
+<p>Descreva o vídeo. A IA cria o roteiro, gera as cenas, narra e monta tudo no seu navegador.</p>
+
+<section>
+  <h2>1. Seu pedido</h2>
+  <textarea id="pedido" rows="3" placeholder="Ex.: um robô pequeno aprendendo a cozinhar, estilo animação 3D"></textarea>
+  <label for="n">Quantidade de cenas</label>
+  <select id="n"><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option></select>
+  <label for="formato">Formato</label>
+  <select id="formato"><option value="1280x720">Horizontal (YouTube)</option><option value="720x1280">Vertical (Reels, TikTok)</option></select>
+  <label for="motor">Motor das cenas</label>
+  <select id="motor">
+    <option value="imagem">Imagens IA animadas (sem cadastro)</option>
+    <option value="wan">Vídeo IA Wan 2.2, da Alibaba (cota grátis pequena)</option>
+    <option value="cog">Vídeo IA CogVideoX-Flash, da Zhipu (precisa do servidor Java)</option>
+  </select>
+  <label><input type="checkbox" id="narrar" checked>Narração em português (baixa o modelo de voz na 1ª vez)</label>
+  <label><input type="checkbox" id="musica" checked>Música de fundo</label>
+  <button id="btRoteiro">Criar roteiro</button>
+</section>
+
+<section id="secRoteiro" hidden>
+  <h2>2. Revise o roteiro</h2>
+  <div id="cenas"></div>
+  <button id="btGerar">Gerar vídeo</button>
+</section>
+
+<section id="secVideo" hidden>
+  <h2>3. Seu vídeo</h2>
+  <canvas id="tela"></canvas>
+  <video id="saida" controls playsinline hidden></video>
+  <a class="btn" id="baixar" hidden>Baixar vídeo</a>
+</section>
+
+<section><h2>Andamento</h2><div id="log">Pronto.</div></section>
+
+<details>
+  <summary>Configurações avançadas (opcional)</summary>
+  <label for="hf">Token do Hugging Face (somente leitura; aumenta a cota)</label>
+  <input id="hf" type="password" autocomplete="off" placeholder="hf_...">
+  <label for="space">Space de vídeo (troque se o padrão sair do ar)</label>
+  <input id="space" value="zerogpu-aoti/wan2-2-fp8da-aoti-faster">
+</details>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const log = m => { $('log').textContent += '\n' + m; $('log').scrollTop = 1e9; };
+const espera = ms => new Promise(r => setTimeout(r, ms));
+const limite = (p, ms) => Promise.race([p, espera(ms).then(() => { throw new Error('tempo esgotado'); })]);
+
+// ---------- preferências salvas neste navegador ----------
+for (const id of ['hf', 'space']) {
+  try { $(id).value = localStorage.getItem(id) || $(id).value; } catch {}
+  $(id).onchange = () => { try { localStorage.setItem(id, $(id).value.trim()); } catch {} };
+}
+
+async function pedir(url, opcoes = {}, ms = 60000) {
+  const r = await fetch(url, { ...opcoes, signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r;
+}
+const postJson = (url, corpo, cab = {}, ms) =>
+  pedir(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...cab }, body: JSON.stringify(corpo) }, ms);
+
+// Servidor Java (só existe quando a página é aberta por ele)
+const local = ['localhost', '127.0.0.1'].includes(location.hostname);
+const servidor = local
+  ? pedir('/api/status', {}, 3000).then(r => r.json()).catch(() => ({ zhipu: false }))
+  : Promise.resolve({ zhipu: false });
+
+// ---------- 1. roteiro ----------
+function instrucao(pedido, n) {
+  return `Você é roteirista. Crie um roteiro com exatamente ${n} cenas para o vídeo: "${pedido}". ` +
+    `Responda SOMENTE com um array JSON: [{"narracao":"frase curta em português, até 15 palavras",` +
+    `"visual":"detailed image prompt in English, keep the same characters and style in every scene"}]`;
+}
+function lerCenas(texto, n) {
+  const a = JSON.parse(texto.slice(texto.indexOf('['), texto.lastIndexOf(']') + 1));
+  const ok = a.filter(c => c && typeof c.narracao === 'string' && typeof c.visual === 'string');
+  if (!ok.length) throw new Error('roteiro vazio');
+  return ok.slice(0, n);
+}
+async function roteiro(pedido, n) {
+  const pergunta = instrucao(pedido, n);
+  if ((await servidor).zhipu) {
+    try {
+      const j = await (await postJson('/api/chat', { model: 'glm-4.7-flash', messages: [{ role: 'user', content: pergunta }] }, {}, 90000)).json();
+      log('Roteiro escrito pelo GLM (China).');
+      return lerCenas(j.choices[0].message.content, n);
+    } catch (e) { log('GLM falhou: ' + e.message); }
+  }
+  try {
+    const t = await (await pedir('https://text.pollinations.ai/' + encodeURIComponent(pergunta), {}, 45000)).text();
+    const c = lerCenas(t, n);
+    log('Roteiro escrito pela IA do Pollinations.');
+    return c;
+  } catch (e) { log('IA de texto indisponível (' + e.message + '). Usei um roteiro simples; edite à vontade.'); }
+  const frases = pedido.split(/[.\n;!?]+/).map(s => s.trim()).filter(Boolean);
+  const planos = ['wide establishing shot', 'medium shot', 'close-up', 'dynamic action shot', 'aerial view', 'final scene, warm light'];
+  return Array.from({ length: n }, (_, i) => {
+    const f = frases[i % frases.length];
+    return { narracao: i < frases.length ? f : '', visual: `${f}, ${planos[i]}, cinematic, highly detailed` };
+  });
+}
+
+function campo(rotulo, classe, valor) {
+  const l = document.createElement('label'), t = document.createElement('textarea');
+  l.textContent = rotulo; t.className = classe; t.rows = 2; t.value = valor;
+  return [l, t];
+}
+$('btRoteiro').onclick = async () => {
+  const pedido = $('pedido').value.trim();
+  if (!pedido) return $('pedido').focus();
+  $('btRoteiro').disabled = true;
+  log('Criando roteiro...');
+  const cenas = await roteiro(pedido, +$('n').value);
+  $('cenas').replaceChildren(...cenas.map((c, i) => {
+    const d = document.createElement('div');
+    d.className = 'cena';
+    d.append(...campo(`Cena ${i + 1}: narração e legenda`, 'narracao', c.narracao), ...campo('O que aparece', 'visual', c.visual));
+    return d;
+  }));
+  $('secRoteiro').hidden = false;
+  $('btRoteiro').disabled = false;
+};
+
+// ---------- 2. imagens (sem cadastro) ----------
+function carregarImagem(src) {
+  return new Promise((ok, erro) => {
+    const i = new Image();
+    i.onload = () => ok(i);
+    i.onerror = () => erro(new Error('imagem inválida'));
+    i.src = src;
+  });
+}
+async function imagemPollinations(prompt, w, h) {
+  const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=${w}&height=${h}&seed=${Math.floor(Math.random() * 1e6)}`;
+  const blob = await (await pedir(url, {}, 60000)).blob();
+  return { img: await carregarImagem(URL.createObjectURL(blob)), blob };
+}
+async function imagemHorde(prompt, w, h) {
+  const api = 'https://aihorde.net/api/v2/generate/';
+  const [width, height] = w > h ? [640, 384] : [384, 640];
+  const { id } = await (await postJson(api + 'async',
+    { prompt, params: { width, height, steps: 20, n: 1 }, r2: false, nsfw: false, censor_nsfw: true },
+    { apikey: '0000000000' })).json();
+  for (let i = 0; i < 48; i++) {
+    await espera(5000);
+    const c = await (await pedir(api + 'check/' + id)).json();
+    if (c.faulted || c.is_possible === false) throw new Error('sem voluntários disponíveis');
+    if (c.done) {
+      const s = await (await pedir(api + 'status/' + id)).json();
+      const blob = await (await pedir('data:image/webp;base64,' + s.generations[0].img)).blob();
+      return { img: await carregarImagem(URL.createObjectURL(blob)), blob };
+    }
+    if (i % 4 === 0) log(`  fila do AI Horde: posição ${c.queue_position}`);
+  }
+  throw new Error('fila longa demais');
+}
+async function gerarImagem(prompt, w, h) {
+  for (const [nome, f] of [['Pollinations', imagemPollinations], ['AI Horde', imagemHorde]]) {
+    try { const r = await f(prompt, w, h); log('  imagem: ' + nome); return r; }
+    catch (e) { log(`  ${nome} falhou: ${e.message}`); }
+  }
+  return null;
+}
+
+// ---------- 2b. clipes de vídeo ----------
+async function carregarVideo(url) {
+  const blob = await (await pedir(url, {}, 180000)).blob();
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.loop = true; v.preload = 'auto';
+  await limite(new Promise((ok, erro) => {
+    v.onloadeddata = ok;
+    v.onerror = () => erro(new Error('vídeo inválido'));
+    v.src = URL.createObjectURL(blob);
+  }), 30000);
+  return v;
+}
+let clienteWan;
+async function videoWan(prompt, imagem) {
+  if (!clienteWan) {
+    const { Client } = await import('https://cdn.jsdelivr.net/npm/@gradio/client@1/dist/index.min.js');
+    const t = $('hf').value.trim();
+    clienteWan = await limite(Client.connect($('space').value.trim(), t ? { token: t, hf_token: t } : {}), 60000);
+  }
+  const r = await limite(clienteWan.predict('/generate_video', {
+    input_image: imagem, prompt, steps: 6, duration_seconds: 3.5,
+    guidance_scale: 1, guidance_scale_2: 1, seed: 42, randomize_seed: true
+  }), 300000);
+  const d = r.data[0];
+  return carregarVideo(d.video?.url || d.url);
+}
+async function videoCog(prompt) {
+  if (!(await servidor).zhipu) throw new Error('abra pelo servidor Java com ZHIPU_API_KEY');
+  const { id } = await (await postJson('/api/video', { model: 'cogvideox-flash', prompt: prompt.slice(0, 500) })).json();
+  log('  CogVideoX gerando (leva alguns minutos)...');
+  for (let i = 0; i < 90; i++) {
+    await espera(8000);
+    const s = await (await pedir('/api/result/' + id)).json();
+    if (s.task_status === 'SUCCESS') return carregarVideo('/api/arquivo/' + id);
+    if (s.task_status === 'FAIL') throw new Error('geração recusada');
+  }
+  throw new Error('tempo esgotado');
+}
+
+// ---------- 3. voz e música ----------
+let voz;
+async function narrar(texto, ac) {
+  if (!voz) {
+    log('Baixando o modelo de voz (só na primeira vez)...');
+    const { pipeline } = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+    voz = await pipeline('text-to-speech', 'Xenova/mms-tts-por', { dtype: 'fp32' });
+  }
+  const s = await voz(texto);
+  const b = ac.createBuffer(1, s.audio.length, s.sampling_rate);
+  b.getChannelData(0).set(s.audio);
+  return b;
+}
+function tocarMusica(ac, destino) {
+  const ganho = ac.createGain();
+  ganho.gain.value = 0.035;
+  ganho.connect(destino);
+  const osc = [220, 277.18, 329.63].map(f => {
+    const o = ac.createOscillator();
+    o.type = 'triangle'; o.frequency.value = f; o.connect(ganho); o.start();
+    return o;
+  });
+  return () => osc.forEach(o => o.stop());
+}
+
+// ---------- 4. montagem ----------
+function desenhar(g, c, p) {
+  const W = g.canvas.width, H = g.canvas.height;
+  const midia = c.video || c.img;
+  if (midia) {
+    const w = midia.videoWidth || midia.width, h = midia.videoHeight || midia.height;
+    const zoom = c.video ? 1 : 1 + 0.12 * p;
+    const e = Math.max(W / w, H / h) * zoom;
+    const desvio = c.video ? 0 : (p - 0.5) * (w * e - W) * (c.i % 2 ? 1 : -1);
+    g.drawImage(midia, (W - w * e) / 2 + desvio, (H - h * e) / 2, w * e, h * e);
+  } else {
+    const f = g.createLinearGradient(0, 0, W, H);
+    f.addColorStop(0, `hsl(${c.i * 70 + 220} 60% 25%)`);
+    f.addColorStop(1, `hsl(${c.i * 70 + 290} 60% 45%)`);
+    g.fillStyle = f;
+    g.fillRect(0, 0, W, H);
+  }
+  if (!c.texto) return;
+  g.font = `bold ${Math.round(W / (W > H ? 32 : 20))}px system-ui,sans-serif`;
+  const linhas = [''];
+  for (const p2 of c.texto.split(/\s+/)) {
+    const t = (linhas.at(-1) + ' ' + p2).trim();
+    if (g.measureText(t).width > W * 0.86 && linhas.at(-1)) linhas.push(p2);
+    else linhas[linhas.length - 1] = t;
+  }
+  const alt = parseInt(g.font.match(/\d+px/)[0]) * 1.35;
+  g.textAlign = 'center'; g.lineJoin = 'round'; g.lineWidth = alt / 5;
+  g.strokeStyle = '#000'; g.fillStyle = '#fff';
+  linhas.forEach((l, i) => {
+    const y = H * 0.9 - (linhas.length - 1 - i) * alt;
+    g.strokeText(l, W / 2, y);
+    g.fillText(l, W / 2, y);
+  });
+}
+
+async function montar(cenas, ac) {
+  const tela = $('tela'), g = tela.getContext('2d');
+  const destino = ac.createMediaStreamDestination();
+  const fluxo = tela.captureStream(30);
+  destino.stream.getAudioTracks().forEach(t => fluxo.addTrack(t));
+  const tipo = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  const gravador = new MediaRecorder(fluxo, { mimeType: tipo, videoBitsPerSecond: 5e6 });
+  const partes = [];
+  gravador.ondataavailable = e => e.data.size && partes.push(e.data);
+  const fim = new Promise(ok => gravador.onstop = ok);
+  desenhar(g, cenas[0], 0);
+  gravador.start(1000);
+  const parar = $('musica').checked ? tocarMusica(ac, destino) : null;
+  for (const c of cenas) {
+    const dur = Math.max(4, c.audio ? c.audio.duration + 0.6 : 0);
+    if (c.video) { c.video.currentTime = 0; await c.video.play(); }
+    if (c.audio) {
+      const s = ac.createBufferSource();
+      s.buffer = c.audio; s.connect(destino); s.start(ac.currentTime + 0.2);
+    }
+    const inicio = performance.now();
+    await new Promise(ok => {
+      (function quadro() {
+        const p = Math.min(1, (performance.now() - inicio) / (dur * 1000));
+        desenhar(g, c, p);
+        p < 1 ? requestAnimationFrame(quadro) : ok();
+      })();
+    });
+    c.video?.pause();
+  }
+  parar?.();
+  gravador.stop();
+  await fim;
+  return new Blob(partes, { type: tipo.split(';')[0] });
+}
+
+$('btGerar').onclick = async () => {
+  const ac = new AudioContext(); // precisa nascer no toque do usuário
+  ac.resume();
+  $('btGerar').disabled = $('btRoteiro').disabled = true;
+  let trava;
+  try {
+    trava = await navigator.wakeLock?.request('screen').catch(() => null);
+    const [w, h] = $('formato').value.split('x').map(Number);
+    $('tela').width = w; $('tela').height = h;
+    $('secVideo').hidden = false; $('tela').hidden = false;
+    $('saida').hidden = $('baixar').hidden = true;
+    clienteWan = null;
+    const motor = $('motor').value;
+    const cenas = [];
+    for (const [i, el] of [...document.querySelectorAll('.cena')].entries()) {
+      const texto = el.querySelector('.narracao').value.trim();
+      const visual = el.querySelector('.visual').value.trim();
+      const c = { i, texto };
+      log(`Cena ${i + 1}: gerando...`);
+      if (motor === 'cog') {
+        try { c.video = await videoCog(visual); } catch (e) { log('  CogVideoX falhou: ' + e.message); }
+      }
+      if (!c.video) {
+        const r = await gerarImagem(visual, w, h);
+        c.img = r?.img;
+        if (motor === 'wan' && r) {
+          try { c.video = await videoWan(visual, r.blob); log('  vídeo: Wan 2.2'); }
+          catch (e) { log('  Wan falhou (cota ou Space fora do ar): ' + (e.message || e.title)); }
+        }
+      }
+      if (!c.img && !c.video) log('  usando fundo colorido nesta cena.');
+      if ($('narrar').checked && texto) {
+        try { c.audio = await limite(narrar(texto, ac), 240000); }
+        catch (e) { log('  narração falhou: ' + e.message); }
+      }
+      cenas.push(c);
+    }
+    log('Montando o vídeo. Mantenha esta aba aberta e visível.');
+    $('tela').scrollIntoView({ behavior: 'smooth' });
+    const blob = await montar(cenas, ac);
+    const url = URL.createObjectURL(blob);
+    $('saida').src = url; $('saida').hidden = false; $('tela').hidden = true;
+    $('baixar').href = url;
+    $('baixar').download = 'meu-video.' + (blob.type.includes('mp4') ? 'mp4' : 'webm');
+    $('baixar').hidden = false;
+    log('Vídeo pronto!');
+  } catch (e) {
+    log('Erro: ' + e.message);
+  } finally {
+    trava?.release();
+    ac.close();
+    $('btGerar').disabled = $('btRoteiro').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
